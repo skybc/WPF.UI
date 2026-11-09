@@ -21,7 +21,8 @@ internal static class ServiceCollectionExtensions
                 .GetTypes()
                 .Where(x =>
                     x.IsClass
-                    && x.Namespace!.StartsWith(namespaceName, StringComparison.InvariantCultureIgnoreCase)
+                    && !x.IsAbstract
+                    && (x.Namespace?.StartsWith(namespaceName, StringComparison.InvariantCultureIgnoreCase) ?? false)
                 );
 
             foreach (Type? type in types)

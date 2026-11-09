@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.ComponentModel;
 using System.Globalization;
 using System.Reflection;
@@ -8,110 +8,84 @@ namespace Wpf.Ui.Controls;
 
 /// <summary>
 /// Runtime item representing a reflected property to be edited.
+/// Instances can be re-attached to another owner of the same type to be reused.
 /// </summary>
 public sealed class PropertyItem : INotifyPropertyChanged, IDisposable
 {
-    private readonly object _owner;
-    private readonly PropertyInfo _property;
-    private readonly PropertyPanelAttribute _attribute;
-    private readonly PropertyFileAttribute? _fileAttribute;
-    private readonly PropertyComboBoxAttribute? _comboBoxAttribute;
-    private readonly Type _propertyType;
-    private readonly Type _underlyingType;
-    private readonly INotifyPropertyChanged? _ownerInpc;
+    private readonly PropertyPanelMetadata _metadata;
+    private object? _owner;
+    private object[] _owners = Array.Empty<object>();
+    private IReadOnlyList<object> _targets = Array.Empty<object>();
+    private PropertyPanelMetadata[]? _metadatas;
+    private readonly List<INotifyPropertyChanged> _subscribed = new();
     private IValueConverter? _converter;
     private bool _converterInitialized;
-    private bool _isDisposed;
+    private bool _suppressWrite;
+    private bool _committing;
+    private bool _hasPending;
+    private object? _pending;
+    private bool _isMixedValue;
+    private string? _readError;
+    private string? _editReason;
+
     /// <summary>
-    /// 获取枚举项的描述（DescriptionAttribute），若无描述则返回枚举名称。
+    /// Gets or sets the text shown when the selected objects hold different values.
     /// </summary>
-    /// <param name="value">枚举值</param>
-    /// <returns>枚举的描述或名称</returns>
-    public string GetEnumDescription(Enum value)
-    {
-        var type = value.GetType();
-        var name = Enum.GetName(type, value);
-        if (name == null)
-        {
-            return null;
-        }
-        var field = type.GetField(name);
-        var attr = System.Attribute.GetCustomAttribute(field, typeof(System.ComponentModel.DescriptionAttribute)) as System.ComponentModel.DescriptionAttribute;
-        return attr == null ? name : attr.Description;
-    }
+    public static string MixedValueText { get; set; } = "多个值";
+
     public PropertyItem(object owner, PropertyInfo property, PropertyPanelAttribute attribute)
+        : this(owner, PropertyMetadataCache.Get(property, attribute))
     {
-        this._owner = owner;
-        this._property = property;
-        this._attribute = attribute;
+    }
 
-        _propertyType = property.PropertyType;
-        _underlyingType = Nullable.GetUnderlyingType(_propertyType) ?? _propertyType;
-
-        // Try to get PropertyFileAttribute if it exists
-        _fileAttribute = property.GetCustomAttribute<PropertyFileAttribute>();
-
-        // Try to get PropertyComboBoxAttribute if it exists
-        _comboBoxAttribute = property.GetCustomAttribute<PropertyComboBoxAttribute>();
-
-        if (IsEnum)
+    internal PropertyItem(object? owner, PropertyPanelMetadata metadata)
+    {
+        _metadata = metadata;
+        if (owner != null)
         {
-            var enums = Enum.GetValues(_underlyingType);
-            var list = new KeyValuePair<string, Enum>[enums.Length];
-            for (int i = 0; i < enums.Length; i++)
-            {
-                var enumValue = (Enum)enums.GetValue(i)!;
-                // describe attribute support can be added here if needed
-                var key = GetEnumDescription(enumValue);
-                if (key == null)
-                {
-                    key = enumValue.ToString()!;
-                }
-                list[i] = new KeyValuePair<string, Enum>(key, enumValue);
-            }
-            EnumValues = list;
-        }
-
-        _ownerInpc = owner as INotifyPropertyChanged;
-        if (_ownerInpc != null)
-        {
-            _ownerInpc.PropertyChanged += OwnerOnPropertyChanged;
+            Attach(new[] { owner }, null);
         }
     }
-    public object Owner => _owner;
-    public string Name => _property.Name;
 
-    public string DisplayName => string.IsNullOrWhiteSpace(_attribute.DisplayName) ? Name : _attribute.DisplayName!;
+    public event PropertyChangedEventHandler? PropertyChanged;
 
-    public double DisplayNameWidth => _attribute.DisplayNameWidth;
+    internal PropertyPanelMetadata Metadata => _metadata;
 
-    public string? Description => _attribute.Description;
+    public object Owner => _owner!;
 
-    public string? GroupName => _attribute.GroupName;
+    public string Name => _metadata.Name;
 
-    public int Order => _attribute.Order;
+    public string DisplayName => _metadata.DisplayName;
 
-    public PropertyPanelAttribute Attribute => _attribute;
+    public double DisplayNameWidth => _metadata.Attribute.DisplayNameWidth;
 
-    public Type PropertyType => _propertyType;
+    public string? Description => _metadata.Attribute.Description;
 
-    public Type UnderlyingType => _underlyingType;
+    public string? GroupName => _metadata.Attribute.GroupName;
 
-    public bool IsReadOnly => !_property.CanWrite;
+    public int Order => _metadata.Attribute.Order;
 
-    public bool IsEnum => _underlyingType.IsEnum;
+    public PropertyPanelAttribute Attribute => _metadata.Attribute;
 
-    public KeyValuePair<string, Enum>[]? EnumValues { get; }
+    public Type PropertyType => _metadata.PropertyType;
 
-    public double Min => _attribute.Min;
+    public Type UnderlyingType => _metadata.UnderlyingType;
 
-    public double Max => _attribute.Max;
+    public bool IsReadOnly => _metadata.IsReadOnly;
 
-    public double Step => _attribute.Step;
+    public bool IsEnum => _metadata.IsEnum;
 
-    public PropertyFileAttribute? FileAttribute => _fileAttribute;
+    public KeyValuePair<string, Enum>[]? EnumValues => _metadata.EnumValues;
 
-    public PropertyComboBoxAttribute? ComboBoxAttribute => _comboBoxAttribute;
+    public double Min => _metadata.Attribute.Min;
+
+    public double Max => _metadata.Attribute.Max;
+
+    public double Step => _metadata.Attribute.Step;
+
+    public PropertyFileAttribute? FileAttribute => _metadata.FileAttribute;
+
+    public PropertyComboBoxAttribute? ComboBoxAttribute => _metadata.ComboBoxAttribute;
 
     /// <summary>
     /// Gets the IValueConverter instance if one is specified in the attribute.
@@ -121,28 +95,338 @@ public sealed class PropertyItem : INotifyPropertyChanged, IDisposable
 
     public object? CurrentValue
     {
-        get => _property.GetValue(_owner);
+        get
+        {
+            if (_owner == null)
+            {
+                return null;
+            }
+
+            if (_owners.Length == 1)
+            {
+                return _metadata.Getter(_owner);
+            }
+
+            if (_hasPending)
+            {
+                return _pending;
+            }
+
+            if (_isMixedValue || _readError != null)
+            {
+                return null;
+            }
+
+            try
+            {
+                return _metadata.Getter(_owner);
+            }
+            catch
+            {
+                return null;
+            }
+        }
+
         set
         {
-            if (IsReadOnly)
+            if (IsReadOnly || _suppressWrite || _owner == null)
+            {
                 return;
+            }
+
+            if (_owners.Length > 1)
+            {
+                if (_editReason != null)
+                {
+                    return;
+                }
+
+                if (DeferCommit)
+                {
+                    _pending = value;
+                    _hasPending = true;
+                    if (_isMixedValue)
+                    {
+                        _isMixedValue = false;
+                        NotifyMixedEditor();
+                        OnPropertyChanged(nameof(Hint));
+                    }
+
+                    return;
+                }
+
+                ApplyToAll(value);
+                return;
+            }
+
+            if (_metadata.Setter == null)
+            {
+                return;
+            }
 
             var converted = ConvertToPropertyType(value);
-            _property.SetValue(_owner, converted);
+            _metadata.Setter(_owner, converted);
             OnPropertyChanged(nameof(CurrentValue));
         }
     }
 
+    /// <summary>
+    /// Gets all edited objects.
+    /// </summary>
+    internal IReadOnlyList<object> Owners => _targets;
+
+    /// <summary>
+    /// Gets a value indicating whether several objects are edited together.
+    /// </summary>
+    internal bool IsMulti => _owners.Length > 1;
+
+    /// <summary>
+    /// Gets or sets a value indicating whether edits are kept pending until <see cref="CommitPending"/> (multi-object only).
+    /// </summary>
+    internal bool DeferCommit { get; set; }
+
+    internal bool HasPending => _hasPending;
+
+    /// <summary>
+    /// Gets or sets the callback invoked after a multi-object commit.
+    /// </summary>
+    internal Action<PropertyEditCompletedEventArgs>? Completed { get; set; }
+
+    /// <summary>
+    /// Gets or sets the optional multi-object aware custom editor.
+    /// </summary>
+    internal IPropertyPanelMultiEditor? MultiEditor { get; set; }
+
+    /// <summary>
+    /// Gets a value indicating whether the edited objects currently hold different values.
+    /// </summary>
+    public bool IsMixedValue => _isMixedValue;
+
+    /// <summary>
+    /// Gets the reason why editing is not allowed for the current selection, or null.
+    /// </summary>
+    internal string? EditReason => _editReason;
+
+    /// <summary>
+    /// Gets the hint text (not editable reason, read error or the mixed value text), or null.
+    /// </summary>
+    public string? Hint => _editReason ?? _readError ?? (_isMixedValue ? MixedValueText : null);
+
+    /// <summary>
+    /// Gets the description of an enum value, or its name if no description is defined.
+    /// </summary>
+    public string GetEnumDescription(Enum value) => PropertyPanelMetadata.GetEnumDescription(value)!;
+
+    /// <summary>
+    /// Re-targets this item to another owner and refreshes bound editors.
+    /// </summary>
+    internal void Attach(object[] owners, PropertyPanelMetadata[]? metadatas)
+    {
+        Detach();
+        _owners = owners;
+        _targets = Array.AsReadOnly(owners);
+        _owner = owners[0];
+        _metadatas = metadatas;
+        foreach (var o in owners)
+        {
+            if (o is INotifyPropertyChanged inpc)
+            {
+                inpc.PropertyChanged += OwnerOnPropertyChanged;
+                _subscribed.Add(inpc);
+            }
+        }
+
+        Refresh();
+    }
+
+    /// <summary>
+    /// Releases the current owners without notifying editors. Pending edits are discarded; call
+    /// <see cref="CommitPending"/> first to keep them.
+    /// </summary>
+    internal void Detach()
+    {
+        foreach (var inpc in _subscribed)
+        {
+            inpc.PropertyChanged -= OwnerOnPropertyChanged;
+        }
+
+        _subscribed.Clear();
+        _owners = Array.Empty<object>();
+        _targets = _owners;
+        _owner = null;
+        _metadatas = null;
+        _hasPending = false;
+        _pending = null;
+        _isMixedValue = false;
+        _readError = null;
+        _editReason = null;
+        DeferCommit = false;
+        Completed = null;
+        MultiEditor = null;
+    }
+
+    /// <summary>
+    /// Re-reads the values of all owners and refreshes bound editors without writing back.
+    /// </summary>
+    internal void Refresh()
+    {
+        if (_owner == null)
+        {
+            return;
+        }
+
+        _hasPending = false;
+        _pending = null;
+        UpdateMixedState();
+
+        var previous = _suppressWrite;
+        _suppressWrite = true;
+        try
+        {
+            OnPropertyChanged(nameof(CurrentValue));
+            OnPropertyChanged(nameof(Hint));
+        }
+        finally
+        {
+            _suppressWrite = previous;
+        }
+    }
+
+    /// <summary>
+    /// Writes the pending (deferred) value to every owner.
+    /// </summary>
+    internal void CommitPending()
+    {
+        if (!_hasPending || _owner == null)
+        {
+            return;
+        }
+
+        var value = _pending;
+        _hasPending = false;
+        _pending = null;
+        ApplyToAll(value);
+    }
+
+    /// <summary>
+    /// Drops the pending value and shows the real values again.
+    /// </summary>
+    internal void DiscardPending() => Refresh();
+
+    private PropertyPanelMetadata MetadataAt(int index) => _metadatas?[index] ?? _metadata;
+
+    private void NotifyMixedEditor()
+    {
+        if (MultiEditor != null)
+        {
+            MultiEditor.IsMixedValue = _isMixedValue;
+        }
+    }
+
+    private void UpdateMixedState()
+    {
+        _readError = null;
+        _editReason = null;
+        _isMixedValue = false;
+        if (_owners.Length > 1)
+        {
+            try
+            {
+                var first = MetadataAt(0).Getter(_owners[0]);
+                for (var i = 1; i < _owners.Length; i++)
+                {
+                    if (!Equals(first, MetadataAt(i).Getter(_owners[i])))
+                    {
+                        _isMixedValue = true;
+                        break;
+                    }
+                }
+            }
+            catch (Exception ex)
+            {
+                _isMixedValue = false;
+                _readError = ex.GetBaseException().Message;
+            }
+
+            if (MultiEditor != null)
+            {
+                try
+                {
+                    if (!MultiEditor.CanEdit(_targets, Name, out var reason))
+                    {
+                        _editReason = string.IsNullOrWhiteSpace(reason) ? "当前选择不允许编辑。" : reason;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    _editReason = ex.GetBaseException().Message;
+                }
+            }
+        }
+
+        NotifyMixedEditor();
+    }
+
+    /// <summary>
+    /// Writes one value to every owner. A failing owner never rolls back the others.
+    /// </summary>
+    private void ApplyToAll(object? value)
+    {
+        var owners = _owners;
+        var failures = new List<PropertyEditFailure>();
+        var succeeded = 0;
+        _committing = true;
+        try
+        {
+            for (var i = 0; i < owners.Length; i++)
+            {
+                try
+                {
+                    var converted = ConvertToPropertyType(value);
+                    if (MultiEditor != null)
+                    {
+                        MultiEditor.ApplyValue(_targets, owners[i], Name, converted);
+                    }
+                    else
+                    {
+                        var setter = MetadataAt(i).Setter
+                            ?? throw new InvalidOperationException($"属性 {Name} 为只读。");
+                        setter(owners[i], converted);
+                    }
+
+                    succeeded++;
+                }
+                catch (Exception ex)
+                {
+                    failures.Add(new PropertyEditFailure(owners[i], Name, ex.GetBaseException()));
+                }
+            }
+        }
+        finally
+        {
+            _committing = false;
+        }
+
+        Refresh();
+        Completed?.Invoke(new PropertyEditCompletedEventArgs(succeeded, failures.AsReadOnly()));
+    }
+
+    /// <summary>
+    /// Cleans up resources and event handlers to prevent memory leaks.
+    /// </summary>
+    public void Dispose() => Detach();
+
     private object? ConvertToPropertyType(object? value)
     {
+        var propertyType = _metadata.PropertyType;
         if (value == null)
         {
-            return _propertyType.IsValueType && Nullable.GetUnderlyingType(_propertyType) == null
-                ? Activator.CreateInstance(_propertyType)
+            return propertyType.IsValueType && Nullable.GetUnderlyingType(propertyType) == null
+                ? Activator.CreateInstance(propertyType)
                 : null;
         }
 
-        var targetType = _underlyingType;
+        var targetType = _metadata.UnderlyingType;
 
         if (targetType.IsEnum)
         {
@@ -150,15 +434,24 @@ public sealed class PropertyItem : INotifyPropertyChanged, IDisposable
             {
                 return Enum.Parse(targetType, s);
             }
+
             if (value.GetType().IsEnum)
             {
                 return value;
             }
+
             return Enum.ToObject(targetType, System.Convert.ChangeType(value, Enum.GetUnderlyingType(targetType), CultureInfo.InvariantCulture)!);
         }
 
         if (targetType == typeof(string))
-            return value?.ToString();
+        {
+            return value.ToString();
+        }
+
+        if (targetType.IsInstanceOfType(value))
+        {
+            return value;
+        }
 
         try
         {
@@ -170,10 +463,6 @@ public sealed class PropertyItem : INotifyPropertyChanged, IDisposable
         }
     }
 
-    /// <summary>
-    /// Gets or creates the IValueConverter instance from the Converter type specified in the attribute.
-    /// </summary>
-    /// <returns>An instance of the converter, or null if no converter is specified or instantiation fails.</returns>
     private IValueConverter? GetConverter()
     {
         if (_converterInitialized)
@@ -183,13 +472,12 @@ public sealed class PropertyItem : INotifyPropertyChanged, IDisposable
 
         _converterInitialized = true;
 
-        var converterType = _attribute.Converter;
+        var converterType = _metadata.Attribute.Converter;
         if (converterType == null)
         {
             return null;
         }
 
-        // Validate that the type implements IValueConverter
         if (!typeof(IValueConverter).IsAssignableFrom(converterType))
         {
             System.Diagnostics.Debug.WriteLine(
@@ -199,10 +487,8 @@ public sealed class PropertyItem : INotifyPropertyChanged, IDisposable
 
         try
         {
-            // Try to instantiate the converter with a parameterless constructor
-            var instance = Activator.CreateInstance(converterType) as IValueConverter;
-            _converter = instance;
-            return instance;
+            _converter = Activator.CreateInstance(converterType) as IValueConverter;
+            return _converter;
         }
         catch (Exception ex)
         {
@@ -214,32 +500,20 @@ public sealed class PropertyItem : INotifyPropertyChanged, IDisposable
 
     private void OwnerOnPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (e.PropertyName == Name || string.IsNullOrEmpty(e.PropertyName))
-        {
-            OnPropertyChanged(nameof(CurrentValue));
-        }
-    }
-
-    public event PropertyChangedEventHandler? PropertyChanged;
-
-    private void OnPropertyChanged(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
-
-    /// <summary>
-    /// Cleans up resources and event handlers to prevent memory leaks.
-    /// </summary>
-    public void Dispose()
-    {
-        if (this._isDisposed)
+        if (_committing || !(e.PropertyName == Name || string.IsNullOrEmpty(e.PropertyName)))
         {
             return;
         }
 
-        this._isDisposed = true;
-
-        // Unsubscribe from owner property changes
-        if (this._ownerInpc != null)
+        var dispatcher = System.Windows.Application.Current?.Dispatcher;
+        if (dispatcher != null && !dispatcher.CheckAccess())
         {
-            this._ownerInpc.PropertyChanged -= OwnerOnPropertyChanged;
+            dispatcher.BeginInvoke(new Action(Refresh));
+            return;
         }
+
+        Refresh();
     }
+
+    private void OnPropertyChanged(string name) => PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(name));
 }

@@ -1,5 +1,8 @@
-﻿using System.Reflection;
+using System.Collections.ObjectModel;
+using System.Collections.Specialized;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
+using System.Windows.Threading;
 
 namespace Wpf.Ui.Controls;
 
@@ -21,9 +24,8 @@ public enum PropertySortMode
 
 /// <summary>
 /// A dynamic property grid-like panel that generates editors based on attributes and types.
-/// Uses ItemsControl with direct control instantiation for better performance and control.
+/// Rows are virtualized and recycled; reflection metadata and editors are cached and reused.
 /// </summary>
-[TemplatePart(Name = "PART_ItemsPanel", Type = typeof(StackPanel))]
 public class PropertyPanel : ItemsControl
 {
     /// <summary>
@@ -33,7 +35,16 @@ public class PropertyPanel : ItemsControl
         nameof(SelectedObject),
         typeof(object),
         typeof(PropertyPanel),
-        new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.BindsTwoWayByDefault, OnSelectedObjectChanged));
+        new FrameworkPropertyMetadata(null, FrameworkPropertyMetadataOptions.BindsTwoWayByDefault, OnRefreshPropertyChanged));
+
+    /// <summary>
+    /// Dependency property for SelectedObjects. When it yields at least one object it takes precedence over SelectedObject.
+    /// </summary>
+    public static readonly DependencyProperty SelectedObjectsProperty = DependencyProperty.Register(
+        nameof(SelectedObjects),
+        typeof(System.Collections.IEnumerable),
+        typeof(PropertyPanel),
+        new PropertyMetadata(null, OnRefreshPropertyChanged));
 
     /// <summary>
     /// Dependency property for DisplayNameWidth.
@@ -42,7 +53,7 @@ public class PropertyPanel : ItemsControl
         nameof(DisplayNameWidth),
         typeof(double),
         typeof(PropertyPanel),
-        new PropertyMetadata(80d, OnDisplayNamePropertiesChanged));
+        new PropertyMetadata(80d, OnRefreshPropertyChanged));
 
     /// <summary>
     /// Dependency property for DisplayNameHorizontalAlignment.
@@ -51,7 +62,7 @@ public class PropertyPanel : ItemsControl
         nameof(DisplayNameHorizontalAlignment),
         typeof(HorizontalAlignment),
         typeof(PropertyPanel),
-        new PropertyMetadata(HorizontalAlignment.Right, OnDisplayNamePropertiesChanged));
+        new PropertyMetadata(HorizontalAlignment.Right, OnRefreshPropertyChanged));
 
     /// <summary>
     /// Dependency property for DisplayNameVerticalAlignment.
@@ -60,7 +71,7 @@ public class PropertyPanel : ItemsControl
         nameof(DisplayNameVerticalAlignment),
         typeof(VerticalAlignment),
         typeof(PropertyPanel),
-        new PropertyMetadata(VerticalAlignment.Center, OnDisplayNamePropertiesChanged));
+        new PropertyMetadata(VerticalAlignment.Center, OnRefreshPropertyChanged));
 
     /// <summary>
     /// Dependency property for SortMode.
@@ -80,7 +91,15 @@ public class PropertyPanel : ItemsControl
         typeof(PropertyPanel),
         new PropertyMetadata(string.Empty, OnSearchTextChanged));
 
-    private Dictionary<PropertyGroupItem, (bool IsFirst, bool IsLast)> pendingGroupMetadata = new Dictionary<PropertyGroupItem, (bool IsFirst, bool IsLast)>();
+    private static readonly TimeSpan SearchDebounce = TimeSpan.FromMilliseconds(150);
+
+    private readonly RowCollection rows = new();
+    private readonly HashSet<string> collapsedGroups = new();
+    private readonly PropertyEditorPool editorPool = new();
+    private DispatcherTimer? searchTimer;
+    private bool refreshPending;
+    private ToggleButton? sortCategoryButton;
+    private ToggleButton? sortNameButton;
 
     /// <summary>
     /// Initializes static members of the PropertyPanel class.
@@ -97,7 +116,7 @@ public class PropertyPanel : ItemsControl
     /// </summary>
     public PropertyPanel()
     {
-        this.Loaded += this.OnLoaded;
+        this.ItemsSource = this.rows;
         this.Unloaded += this.OnUnloaded;
     }
 
@@ -111,7 +130,37 @@ public class PropertyPanel : ItemsControl
     }
 
     /// <summary>
-    /// Gets or sets the width of the DisplayName label. Default is 100.
+    /// Gets or sets the objects edited together. Only properties shared by all objects (same name, type,
+    /// display name and editor configuration, and writable) are shown. Duplicates and nulls are ignored.
+    /// </summary>
+    public System.Collections.IEnumerable? SelectedObjects
+    {
+        get => (System.Collections.IEnumerable?)this.GetValue(SelectedObjectsProperty);
+        set => this.SetValue(SelectedObjectsProperty, value);
+    }
+
+    /// <summary>
+    /// Occurs after a multi-object edit has been written. Failures do not roll back successful targets.
+    /// </summary>
+    public event EventHandler<PropertyEditCompletedEventArgs>? EditCompleted;
+
+    /// <summary>
+    /// Gets the number of editors created (not reused from the pool).
+    /// </summary>
+    public int EditorsCreated => this.editorPool.Created;
+
+    /// <summary>
+    /// Gets the number of times an editor was reused from the pool.
+    /// </summary>
+    public int EditorsReused => this.editorPool.Reused;
+
+    /// <summary>
+    /// Gets the number of editors currently waiting in the pool.
+    /// </summary>
+    public int PooledEditorCount => this.editorPool.Count;
+
+    /// <summary>
+    /// Gets or sets the width of the DisplayName label. Default is 80.
     /// </summary>
     public double DisplayNameWidth
     {
@@ -120,7 +169,7 @@ public class PropertyPanel : ItemsControl
     }
 
     /// <summary>
-    /// Gets or sets the horizontal alignment of the DisplayName label. Default is Left.
+    /// Gets or sets the horizontal alignment of the DisplayName label.
     /// </summary>
     public HorizontalAlignment DisplayNameHorizontalAlignment
     {
@@ -129,7 +178,7 @@ public class PropertyPanel : ItemsControl
     }
 
     /// <summary>
-    /// Gets or sets the vertical alignment of the DisplayName label. Default is Center.
+    /// Gets or sets the vertical alignment of the DisplayName label.
     /// </summary>
     public VerticalAlignment DisplayNameVerticalAlignment
     {
@@ -155,143 +204,60 @@ public class PropertyPanel : ItemsControl
         set => this.SetValue(SearchTextProperty, value);
     }
 
-    /// <summary>
-    /// Called when the control is initialized.
-    /// </summary>
-    /// <param name="e">The event arguments.</param>
+    internal PropertyEditorPool EditorPool => this.editorPool;
+
+    internal void RaiseEditCompleted(PropertyEditCompletedEventArgs args)
+    {
+        this.EditCompleted?.Invoke(this, args);
+    }
+
+    /// <inheritdoc/>
+    public override void OnApplyTemplate()
+    {
+        base.OnApplyTemplate();
+
+        if (this.sortCategoryButton != null)
+        {
+            this.sortCategoryButton.Checked -= this.OnSortCategoryChecked;
+            this.sortCategoryButton.Unchecked -= this.OnSortCategoryUnchecked;
+        }
+
+        if (this.sortNameButton != null)
+        {
+            this.sortNameButton.Checked -= this.OnSortNameChecked;
+            this.sortNameButton.Unchecked -= this.OnSortNameUnchecked;
+        }
+
+        this.sortCategoryButton = this.GetTemplateChild("SortByCategoryButton") as ToggleButton;
+        this.sortNameButton = this.GetTemplateChild("SortByNameButton") as ToggleButton;
+
+        this.UpdateSortButtons();
+
+        if (this.sortCategoryButton != null)
+        {
+            this.sortCategoryButton.Checked += this.OnSortCategoryChecked;
+            this.sortCategoryButton.Unchecked += this.OnSortCategoryUnchecked;
+        }
+
+        if (this.sortNameButton != null)
+        {
+            this.sortNameButton.Checked += this.OnSortNameChecked;
+            this.sortNameButton.Unchecked += this.OnSortNameUnchecked;
+        }
+    }
+
+    /// <inheritdoc/>
     protected override void OnInitialized(EventArgs e)
     {
         base.OnInitialized(e);
-        this.RebuildItems();
-        this.WireUpHeaderButtons();
+        this.ScheduleRefresh();
     }
 
-    /// <summary>
-    /// Wires up the header sort buttons.
-    /// </summary>
-    private void WireUpHeaderButtons()
-    {
-        var sortCategoryButton = this.Template?.FindName("SortByCategoryButton", this) as System.Windows.Controls.Primitives.ToggleButton;
-        var sortNameButton = this.Template?.FindName("SortByNameButton", this) as System.Windows.Controls.Primitives.ToggleButton;
-
-        if (sortCategoryButton != null)
-        {
-            // Set initial state based on current SortMode
-            sortCategoryButton.IsChecked = this.SortMode == PropertySortMode.Category;
-            
-            sortCategoryButton.Checked += (s, e) =>
-            {
-                this.SetCurrentValue(SortModeProperty, PropertySortMode.Category);
-                if (sortNameButton != null)
-                {
-                    sortNameButton.IsChecked = false;
-                }
-            };
-            
-            sortCategoryButton.Unchecked += (s, e) =>
-            {
-                // Prevent unchecking - must have at least one selected
-                if (sortNameButton != null && sortNameButton.IsChecked != true)
-                {
-                    sortCategoryButton.IsChecked = true;
-                }
-            };
-        }
-
-        if (sortNameButton != null)
-        {
-            // Set initial state based on current SortMode
-            sortNameButton.IsChecked = this.SortMode == PropertySortMode.Name;
-            
-            sortNameButton.Checked += (s, e) =>
-            {
-                this.SetCurrentValue(SortModeProperty, PropertySortMode.Name);
-                if (sortCategoryButton != null)
-                {
-                    sortCategoryButton.IsChecked = false;
-                }
-            };
-            
-            sortNameButton.Unchecked += (s, e) =>
-            {
-                // Prevent unchecking - must have at least one selected
-                if (sortCategoryButton != null && sortCategoryButton.IsChecked != true)
-                {
-                    sortNameButton.IsChecked = true;
-                }
-            };
-        }
-    }
-
-    /// <summary>
-    /// Called when items collection changed.
-    /// </summary>
-    /// <param name="e">The event arguments.</param>
-    protected override void OnItemsChanged(System.Collections.Specialized.NotifyCollectionChangedEventArgs e)
-    {
-        base.OnItemsChanged(e);
-
-        if (e.NewItems != null)
-        {
-            foreach (var newItem in e.NewItems.OfType<PropertyGroupItem>())
-            {
-                if (this.pendingGroupMetadata.TryGetValue(newItem, out var metadata))
-                {
-                    var container = this.ItemContainerGenerator.ContainerFromItem(newItem) as PropertyGroupContainer;
-                    if (container != null)
-                    {
-                        container.IsFirstGroup = metadata.IsFirst;
-                        container.IsLastGroup = metadata.IsLast;
-                    }
-                }
-            }
-        }
-    }
-
-    /// <summary>
-    /// Called when the control is loaded.
-    /// </summary>
-    /// <param name="sender">The sender.</param>
-    /// <param name="e">The event arguments.</param>
-    private void OnLoaded(object sender, RoutedEventArgs e)
-    {
-        this.RebuildItems();
-        this.WireUpHeaderButtons();
-    }
-
-    /// <summary>
-    /// Called when the control is unloaded.
-    /// </summary>
-    /// <param name="sender">The sender.</param>
-    /// <param name="e">The event arguments.</param>
-    private void OnUnloaded(object sender, RoutedEventArgs e)
-    {
-        this.CleanupContainers();
-    }
-
-    private static void OnSelectedObjectChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    private static void OnRefreshPropertyChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
         if (d is PropertyPanel panel)
         {
-            if (e.OldValue is INotifyPropertyChanged oldInpc)
-            {
-                oldInpc.PropertyChanged -= panel.OnSelectedObjectPropertyChanged;
-            }
-
-            if (e.NewValue is INotifyPropertyChanged newInpc)
-            {
-                newInpc.PropertyChanged += panel.OnSelectedObjectPropertyChanged;
-            }
-
-            panel.RebuildItems();
-        }
-    }
-
-    private static void OnDisplayNamePropertiesChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
-    {
-        if (d is PropertyPanel panel)
-        {
-            panel.RebuildItems();
+            panel.ScheduleRefresh();
         }
     }
 
@@ -299,21 +265,8 @@ public class PropertyPanel : ItemsControl
     {
         if (d is PropertyPanel panel)
         {
-            // Update button states when SortMode changes
-            var sortCategoryButton = panel.Template?.FindName("SortByCategoryButton", panel) as System.Windows.Controls.Primitives.ToggleButton;
-            var sortNameButton = panel.Template?.FindName("SortByNameButton", panel) as System.Windows.Controls.Primitives.ToggleButton;
-
-            if (sortCategoryButton != null)
-            {
-                sortCategoryButton.IsChecked = panel.SortMode == PropertySortMode.Category;
-            }
-
-            if (sortNameButton != null)
-            {
-                sortNameButton.IsChecked = panel.SortMode == PropertySortMode.Name;
-            }
-
-            panel.RebuildItems();
+            panel.UpdateSortButtons();
+            panel.ScheduleRefresh();
         }
     }
 
@@ -321,145 +274,262 @@ public class PropertyPanel : ItemsControl
     {
         if (d is PropertyPanel panel)
         {
-            panel.RebuildItems();
+            panel.RestartSearchTimer();
         }
     }
 
-    private void OnSelectedObjectPropertyChanged(object sender, PropertyChangedEventArgs e)
+    private void OnSortCategoryChecked(object sender, RoutedEventArgs e)
     {
+        this.SetCurrentValue(SortModeProperty, PropertySortMode.Category);
     }
 
-    private void CleanupContainers()
+    private void OnSortNameChecked(object sender, RoutedEventArgs e)
     {
-        foreach (var item in this.Items.OfType<PropertyItem>())
+        this.SetCurrentValue(SortModeProperty, PropertySortMode.Name);
+    }
+
+    private void OnSortCategoryUnchecked(object sender, RoutedEventArgs e)
+    {
+        // Prevent unchecking - one mode must always be selected
+        if (this.SortMode == PropertySortMode.Category && this.sortCategoryButton != null)
         {
-            item.Dispose();
+            this.sortCategoryButton.IsChecked = true;
         }
-
-        foreach (var group in this.Items.OfType<PropertyGroupItem>())
-        {
-            group.Dispose();
-        }
-
-        this.Items.Clear();
-        this.pendingGroupMetadata.Clear();
     }
 
-    private bool MatchesSearchText(PropertyItem item)
+    private void OnSortNameUnchecked(object sender, RoutedEventArgs e)
     {
-        if (string.IsNullOrWhiteSpace(this.SearchText))
+        if (this.SortMode == PropertySortMode.Name && this.sortNameButton != null)
         {
-            return true;
+            this.sortNameButton.IsChecked = true;
         }
-
-        return item.DisplayName.Contains(this.SearchText, System.StringComparison.OrdinalIgnoreCase);
     }
 
-    private void RebuildItems()
+    private void UpdateSortButtons()
     {
-        this.CleanupContainers();
+        if (this.sortCategoryButton != null)
+        {
+            this.sortCategoryButton.IsChecked = this.SortMode == PropertySortMode.Category;
+        }
 
-        if (this.SelectedObject == null)
+        if (this.sortNameButton != null)
+        {
+            this.sortNameButton.IsChecked = this.SortMode == PropertySortMode.Name;
+        }
+    }
+
+    private void OnUnloaded(object sender, RoutedEventArgs e)
+    {
+        this.searchTimer?.Stop();
+    }
+
+    private void RestartSearchTimer()
+    {
+        if (this.searchTimer == null)
+        {
+            this.searchTimer = new DispatcherTimer(DispatcherPriority.Background, this.Dispatcher)
+            {
+                Interval = SearchDebounce,
+            };
+            this.searchTimer.Tick += (s, e) =>
+            {
+                this.searchTimer!.Stop();
+                this.ScheduleRefresh();
+            };
+        }
+
+        this.searchTimer.Stop();
+        this.searchTimer.Start();
+    }
+
+    private void ScheduleRefresh()
+    {
+        if (this.refreshPending)
         {
             return;
         }
 
-        var type = this.SelectedObject.GetType();
-        var props = type.GetProperties(BindingFlags.Instance | BindingFlags.Public)
-            .Where(p => p.GetMethod != null)
-            .Select(p => new { Prop = p, Attr = p.GetCustomAttribute<PropertyPanelAttribute>(true) })
-            .Where(x => x.Attr != null )
-            .OrderBy(x => x.Attr.Order)
-            .ThenBy(x => x.Prop.Name)
-            .ToList();
+        this.refreshPending = true;
+        this.Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(this.Refresh));
+    }
 
-        var filteredProps = props
-            .Select(p => new { Prop = p.Prop, Attr = p.Attr, Item = new PropertyItem(this.SelectedObject, p.Prop, p.Attr) })
-            .Where(x => this.MatchesSearchText(x.Item))
-            .ToList();
+    private void OnGroupToggled(PropertyGroupRow group)
+    {
+        if (group.IsExpanded)
+        {
+            this.collapsedGroups.Remove(group.GroupName);
+        }
+        else
+        {
+            this.collapsedGroups.Add(group.GroupName);
+        }
+
+        this.ScheduleRefresh();
+    }
+
+    private void Refresh()
+    {
+        this.refreshPending = false;
+
+        var owners = this.ResolveSelection();
+        if (owners.Length == 0)
+        {
+            this.rows.ReplaceAll(Array.Empty<PropertyRow>());
+            return;
+        }
+
+        var metadata = PropertyMetadataCache.Get(owners[0].GetType());
+        var types = owners.Length > 1 ? owners.Select(o => PropertyMetadataCache.Get(o.GetType())).ToArray() : null;
+        var search = this.SearchText;
+        var hasSearch = !string.IsNullOrWhiteSpace(search);
+        var source = this.SortMode == PropertySortMode.Name ? metadata.ByDisplayName : metadata.Properties;
+
+        var result = new List<PropertyRow>(source.Length + 8);
 
         if (this.SortMode == PropertySortMode.Name)
         {
-            var sortedByName = filteredProps
-                .OrderBy(x => x.Item.DisplayName)
-                .ToList();
-
-            foreach (var item in sortedByName)
+            foreach (var m in source)
             {
-                this.Items.Add(item.Item);
+                if (hasSearch && !m.DisplayName.Contains(search, StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                var row = this.CreateRow(owners, types, m);
+                if (row != null)
+                {
+                    result.Add(row);
+                }
             }
         }
         else
         {
-            var groupedProps = filteredProps
-                .GroupBy(x => string.IsNullOrWhiteSpace(x.Attr.GroupName) ? null : x.Attr.GroupName)
-                .OrderBy(g => g.Key == null ? 0 : 1)
-                .ThenBy(g => g.Key ?? string.Empty)
-                .ToList();
-
-            var totalGroups = groupedProps.Count;
-            var currentGroupIndex = 0;
-
-            foreach (var group in groupedProps)
+            var groups = new Dictionary<string, PropertyGroupRow>();
+            foreach (var m in source)
             {
-                var isFirstGroup = currentGroupIndex == 0;
-                var isLastGroup = currentGroupIndex == totalGroups - 1;
-
-                if (group.Key == null)
+                if (hasSearch && !m.DisplayName.Contains(search, StringComparison.OrdinalIgnoreCase))
                 {
-                    // No grouping - add items directly
-                    foreach (var p in group)
-                    {
-                        this.Items.Add(p.Item);
-                    }
-                }
-                else
-                {
-                    // Create a group
-                    var groupItem = new PropertyGroupItem(group.Key);
-                    foreach (var p in group)
-                    {
-                        groupItem.Items.Add(p.Item);
-                    }
-
-                    this.Items.Add(groupItem);
-
-                    // Store metadata for this group
-                    this.pendingGroupMetadata[groupItem] = (isFirstGroup, isLastGroup);
+                    continue;
                 }
 
-                currentGroupIndex++;
+                var itemRow = this.CreateRow(owners, types, m);
+                if (itemRow == null)
+                {
+                    continue;
+                }
+
+                if (m.GroupName == null)
+                {
+                    result.Add(itemRow);
+                    continue;
+                }
+
+                if (!groups.TryGetValue(m.GroupName, out var group))
+                {
+                    group = new PropertyGroupRow(m.GroupName, !this.collapsedGroups.Contains(m.GroupName), this.OnGroupToggled);
+                    groups[m.GroupName] = group;
+                }
+
+                group.Children.Add(itemRow);
             }
 
-            // Apply metadata immediately after all groups are added
-            this.ApplyGroupMetadata();
+            foreach (var group in groups.Values.OrderBy(g => g.GroupName))
+            {
+                result.Add(group);
+                if (group.IsExpanded)
+                {
+                    result.AddRange(group.Children);
+                }
+            }
         }
+
+        this.rows.ReplaceAll(result);
+    }
+
+    private object[] ResolveSelection()
+    {
+        var list = new List<object>();
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        if (this.SelectedObjects != null)
+        {
+            foreach (var item in this.SelectedObjects)
+            {
+                if (item != null && seen.Add(item))
+                {
+                    list.Add(item);
+                }
+            }
+        }
+
+        if (list.Count == 0 && this.SelectedObject != null)
+        {
+            list.Add(this.SelectedObject);
+        }
+
+        return list.ToArray();
     }
 
     /// <summary>
-    /// Applies group metadata (IsFirstGroup/IsLastGroup) to all PropertyGroupContainers.
+    /// Creates a row for the property. With several objects the first object is the baseline and the property is kept
+    /// only when every object has it with the same type, display name and editor configuration, and it is writable.
     /// </summary>
-    private void ApplyGroupMetadata()
+    private PropertyItemRow? CreateRow(object[] owners, TypeMetadata[]? types, PropertyPanelMetadata m)
     {
-        var groupItems = this.Items.OfType<PropertyGroupItem>().ToList();
-        
-        for (int i = 0; i < groupItems.Count; i++)
+        if (types == null)
         {
-            var groupItem = groupItems[i];
-            var isFirstGroup = i == 0;
-            var isLastGroup = i == groupItems.Count - 1;
+            return new PropertyItemRow(this, owners, m, null);
+        }
 
-            var container = this.ItemContainerGenerator.ContainerFromItem(groupItem) as PropertyGroupContainer;
-            if (container != null)
+        if (m.IsReadOnly)
+        {
+            return null;
+        }
+
+        var metadatas = new PropertyPanelMetadata[owners.Length];
+        metadatas[0] = m;
+        var allSame = true;
+        for (var i = 1; i < types.Length; i++)
+        {
+            var other = types[i].Find(m.Name);
+            if (other == null
+                || other.IsReadOnly
+                || other.PropertyType != m.PropertyType
+                || !string.Equals(other.DisplayName, m.DisplayName, StringComparison.CurrentCulture)
+                || other.Attribute.Editor != m.Attribute.Editor
+                || other.Attribute.EditorElementType != m.Attribute.EditorElementType
+                || other.Attribute.Converter != m.Attribute.Converter
+                || other.Attribute.Min != m.Attribute.Min
+                || other.Attribute.Max != m.Attribute.Max
+                || other.Attribute.Step != m.Attribute.Step
+                || other.FileAttribute?.Extension != m.FileAttribute?.Extension
+                || other.ComboBoxAttribute?.ItemsSourcePath != m.ComboBoxAttribute?.ItemsSourcePath
+                || other.ComboBoxAttribute?.DisplayMemberPath != m.ComboBoxAttribute?.DisplayMemberPath
+                || other.ComboBoxAttribute?.SelectedValuePath != m.ComboBoxAttribute?.SelectedValuePath)
             {
-                container.IsFirstGroup = isFirstGroup;
-                container.IsLastGroup = isLastGroup;
+                return null;
             }
-            else
+
+            metadatas[i] = other;
+            allSame &= ReferenceEquals(other, m);
+        }
+
+        return new PropertyItemRow(this, owners, m, allSame ? null : metadatas);
+    }
+
+    private sealed class RowCollection : ObservableCollection<PropertyRow>
+    {
+        public void ReplaceAll(IReadOnlyList<PropertyRow> newRows)
+        {
+            this.CheckReentrancy();
+            this.Items.Clear();
+            foreach (var row in newRows)
             {
-                // If container not yet created, store for later application
-                this.pendingGroupMetadata[groupItem] = (isFirstGroup, isLastGroup);
+                this.Items.Add(row);
             }
+
+            this.OnPropertyChanged(new System.ComponentModel.PropertyChangedEventArgs(nameof(this.Count)));
+            this.OnPropertyChanged(new System.ComponentModel.PropertyChangedEventArgs("Item[]"));
+            this.OnCollectionChanged(new NotifyCollectionChangedEventArgs(NotifyCollectionChangedAction.Reset));
         }
     }
 }

@@ -224,10 +224,11 @@ public partial class PasswordBox : TextBox
     /// Handles updates when password is in hidden mode.
     /// </summary>
     /// <param name="isTriggeredByTextInput">True if triggered by user text input.</param>
+
     private void HandleHiddenModeUpdate(bool isTriggeredByTextInput)
     {
         var caretIndex = CaretIndex;
-        var newPassword = isTriggeredByTextInput ? _passwordHelper.GetNewPassword() : Password;
+        var newPassword = (isTriggeredByTextInput ? _passwordHelper.GetNewPassword() : Password) ?? string.Empty;
 
         UpdateWithLock(() =>
         {
@@ -237,7 +238,6 @@ public partial class PasswordBox : TextBox
             RaisePasswordChangedEvent();
         });
     }
-
     /// <summary>
     /// Executes an action while preventing recursive updates.
     /// </summary>

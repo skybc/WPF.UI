@@ -1,185 +1,215 @@
-﻿// This Source Code Form is subject to the terms of the MIT License.
+// This Source Code Form is subject to the terms of the MIT License.
 // If a copy of the MIT was not distributed with this file, You can obtain one at https://opensource.org/licenses/MIT.
 // Copyright (C) Leszek Pomianowski and WPF UI Contributors.
 // All Rights Reserved.
 
 namespace Wpf.Ui.Controls;
 
-using System;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Data;
-using System.Windows.Media;
+using System.Windows.Input;
 
 /// <summary>
-/// Container that wraps a PropertyItem and its associated editor control.
-/// Handles layout and lifetime management to prevent memory leaks.
+/// Recyclable row container. Layout is built once; the PropertyItem and editor are rented
+/// from the panel pool when a row is assigned and returned when the row is released.
 /// </summary>
-internal sealed class PropertyItemContainer : Grid, IDisposable
+internal sealed class PropertyItemContainer : Grid
 {
-    private FrameworkElement editor;
-    private bool isDisposed;
+    private readonly TextBlock label;
+    private readonly TextBlock hint;
+    private readonly ColumnDefinition labelColumn;
+    private PropertyItemRow? row;
+    private PropertyItemView? view;
 
-    /// <summary>
-    /// Initializes a new instance of the <see cref="PropertyItemContainer"/> class.
-    /// </summary>
     public PropertyItemContainer()
     {
         this.VerticalAlignment = VerticalAlignment.Top;
         this.Margin = new Thickness(0, 4, 0, 4);
 
-        // Create columns
-        this.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(100) });  // Default width
+        this.labelColumn = new ColumnDefinition { Width = new GridLength(100) };
+        this.ColumnDefinitions.Add(this.labelColumn);
         this.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
         this.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        this.label = new TextBlock { Margin = new Thickness(0, 0, 4, 0) };
+        SetColumn(this.label, 0);
+        this.Children.Add(this.label);
+
+        this.hint = new TextBlock
+        {
+            IsHitTestVisible = false,
+            VerticalAlignment = VerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Visibility = Visibility.Collapsed,
+        };
+        this.hint.SetResourceReference(TextBlock.ForegroundProperty, "TextFillColorTertiaryBrush");
+        SetColumn(this.hint, 2);
+        System.Windows.Controls.Panel.SetZIndex(this.hint, 1);
+        this.Children.Add(this.hint);
 
         this.Loaded += this.OnLoaded;
         this.Unloaded += this.OnUnloaded;
         this.DataContextChanged += this.OnDataContextChanged;
+        this.AddHandler(LostKeyboardFocusEvent, new KeyboardFocusChangedEventHandler(this.OnLostKeyboardFocus));
+        this.PreviewKeyDown += this.OnPreviewKeyDown;
     }
 
-    /// <summary>
-    /// Gets the PropertyItem associated with this container.
-    /// </summary>
-    public PropertyItem Item => this.DataContext as PropertyItem;
+    private void OnLostKeyboardFocus(object sender, KeyboardFocusChangedEventArgs e)
+    {
+        if (this.view is { Item.HasPending: true } && !(e.NewFocus is DependencyObject target && this.IsAncestorOf(target)))
+        {
+            this.view.Item.CommitPending();
+        }
+    }
+
+    private void OnPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (this.view is not { Item.IsMulti: true, Item.DeferCommit: true } || e.OriginalSource is not System.Windows.Controls.TextBox box)
+        {
+            return;
+        }
+
+        if (e.Key == Key.Enter && !box.AcceptsReturn)
+        {
+            this.view.Item.CommitPending();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape)
+        {
+            this.view.Item.DiscardPending();
+            e.Handled = true;
+        }
+    }
+
+    private void OnItemPropertyChanged(object? sender, System.ComponentModel.PropertyChangedEventArgs e)
+    {
+        if (e.PropertyName == nameof(PropertyItem.Hint))
+        {
+            this.UpdateHint();
+        }
+    }
+
+    private void UpdateHint()
+    {
+        var current = this.view;
+        if (current == null)
+        {
+            return;
+        }
+
+        var text = current.Item.Hint;
+        this.hint.Text = text;
+        this.hint.Visibility = string.IsNullOrEmpty(text) ? Visibility.Collapsed : Visibility.Visible;
+        if (current.Editor != null)
+        {
+            current.Editor.IsEnabled = !current.Item.IsReadOnly && current.Item.EditReason == null;
+        }
+    }
 
     private void OnDataContextChanged(object sender, DependencyPropertyChangedEventArgs e)
     {
-        // Initialize when DataContext is set via ItemsControl/DataTemplate
-        if (e.NewValue is PropertyItem item && this.Children.Count == 0)
+        this.Release();
+        this.row = e.NewValue as PropertyItemRow;
+        if (this.row != null && this.IsLoaded)
         {
-            this.InitializeContainer(item);
+            this.Acquire();
         }
     }
 
     private void OnLoaded(object sender, RoutedEventArgs e)
     {
-        // Fallback: initialize when loaded if not already initialized
-        if (this.DataContext is PropertyItem item && this.Children.Count == 0)
+        if (this.view == null)
         {
-            this.InitializeContainer(item);
+            this.row ??= this.DataContext as PropertyItemRow;
+            if (this.row != null)
+            {
+                this.Acquire();
+            }
         }
     }
 
     private void OnUnloaded(object sender, RoutedEventArgs e)
     {
-        this.Dispose();
+        this.Release();
     }
 
-    private void InitializeContainer(PropertyItem item)
+    private void Acquire()
     {
-        // Clear existing children
-        this.Children.Clear();
-
-        if (item == null)
+        var current = this.row;
+        if (current == null || this.view != null)
         {
             return;
         }
 
-        // Get parent PropertyPanel from visual tree
-        PropertyPanel panel = this.FindParent<PropertyPanel>(this);
-        if (panel == null)
-        {
-            return;
-        }
+        var panel = current.Panel;
+        var metadata = current.Metadata;
+        var attribute = metadata.Attribute;
 
-        // Update Grid columns based on panel settings
-        this.ColumnDefinitions.Clear();
-        double labelWidth = item.DisplayNameWidth > 0 ? item.DisplayNameWidth : panel.DisplayNameWidth;
-        this.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(labelWidth) });  // Label column
-        this.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });  // Spacer
-        this.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });  // Editor column
+        this.labelColumn.Width = new GridLength(attribute.DisplayNameWidth > 0 ? attribute.DisplayNameWidth : panel.DisplayNameWidth);
+        this.label.Text = metadata.DisplayName;
+        this.label.VerticalAlignment = panel.DisplayNameVerticalAlignment;
+        this.label.HorizontalAlignment = panel.DisplayNameHorizontalAlignment;
 
-        // Create label
-        var label = new TextBlock
-        {
-            Text = item.DisplayName,
-            VerticalAlignment = panel.DisplayNameVerticalAlignment,
-            HorizontalAlignment = panel.DisplayNameHorizontalAlignment,
-            Margin = new Thickness(0, 0, 4, 0),
-        };
+        this.view = panel.EditorPool.Rent(current, panel);
 
-        Grid.SetColumn(label, 0);
-        this.Children.Add(label);
-
-        // Create editor
-        this.editor = PropertyEditorFactory.CreateEditor(item, panel);
-        if (editor == null)
+        var item = this.view.Item;
+        var editor = this.view.Editor;
+        if (current.Owners.Length > 1)
         {
-            return;
-        }
-        // Bind visibility if IsVisible path is specified
-        if (!string.IsNullOrEmpty(item.Attribute.IsVisible))
-        {
-            var visibilityBinding = new Binding(item.Attribute.IsVisible)
+            item.Completed = panel.RaiseEditCompleted;
+            item.DeferCommit = editor is System.Windows.Controls.TextBox;
+            if (editor is IPropertyPanelMultiEditor multiEditor)
             {
-                Source = item.Owner,
+                item.MultiEditor = multiEditor;
+                item.Refresh();
+            }
+        }
+
+        item.PropertyChanged += this.OnItemPropertyChanged;
+        this.hint.Margin = editor is System.Windows.Controls.CheckBox ? new Thickness(24, 0, 0, 0) : new Thickness(8, 0, 8, 0);
+        if (editor != null)
+        {
+            editor.VerticalAlignment = VerticalAlignment.Center;
+            SetColumn(editor, 2);
+            this.Children.Add(editor);
+        }
+
+        this.UpdateHint();
+
+        if (!string.IsNullOrEmpty(attribute.IsVisible))
+        {
+            this.SetBinding(VisibilityProperty, new Binding(attribute.IsVisible)
+            {
+                Source = current.Owner,
                 Mode = BindingMode.OneWay,
-                Converter = new System.Windows.Controls.BooleanToVisibilityConverter()
-            };
-            this.SetBinding(Grid.VisibilityProperty, visibilityBinding);
+                Converter = new BooleanToVisibilityConverter(),
+            });
         }
-
-        this.editor.VerticalAlignment = VerticalAlignment.Center;
-        this.editor.Margin = new Thickness(0, 0, 0, 0);
-        Grid.SetColumn(this.editor, 2);
-        this.Children.Add(this.editor);
     }
 
-    /// <summary>
-    /// Cleans up resources and unbinds to prevent memory leaks.
-    /// </summary>
-    public void Dispose()
+    private void Release()
     {
-        if (this.isDisposed)
+        var current = this.view;
+        if (current != null)
         {
-            return;
-        }
-
-        this.isDisposed = true;
-
-        this.Loaded -= this.OnLoaded;
-        this.Unloaded -= this.OnUnloaded;
-
-        // Clear all bindings on the editor to prevent memory leaks
-        if (this.editor != null)
-        {
-            BindingOperations.ClearAllBindings(this.editor);
-
-            // If editor is a panel with children, clear their bindings too
-            if (this.editor is Panel editorPanel)
+            this.view = null;
+            current.Item.PropertyChanged -= this.OnItemPropertyChanged;
+            current.Item.CommitPending();
+            this.hint.Visibility = Visibility.Collapsed;
+            if (current.Editor != null)
             {
-                foreach (UIElement child in editorPanel.Children)
-                {
-                    if (child is FrameworkElement fe)
-                    {
-                        BindingOperations.ClearAllBindings(fe);
-                    }
-                }
-            }
-        }
-
-        this.Children.Clear();
-        BindingOperations.ClearAllBindings(this);
-    }
-
-    /// <summary>
-    /// Finds the parent element of the specified type in the visual tree.
-    /// </summary>
-    private T FindParent<T>(DependencyObject child) where T : DependencyObject
-    {
-        DependencyObject parent = VisualTreeHelper.GetParent(child);
-
-        while (parent != null)
-        {
-            if (parent is T typedParent)
-            {
-                return typedParent;
+                this.Children.Remove(current.Editor);
+                current.Editor.IsEnabled = !current.Item.IsReadOnly;
             }
 
-            parent = VisualTreeHelper.GetParent(parent);
+            this.row?.Panel.EditorPool.Return(current);
         }
 
-        return null;
+        if (this.row != null && !string.IsNullOrEmpty(this.row.Metadata.Attribute.IsVisible))
+        {
+            BindingOperations.ClearBinding(this, VisibilityProperty);
+            this.Visibility = Visibility.Visible;
+        }
     }
 }

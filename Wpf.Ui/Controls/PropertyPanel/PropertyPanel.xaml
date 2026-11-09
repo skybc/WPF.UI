@@ -3,14 +3,39 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="clr-namespace:Wpf.Ui.Controls">
 
-    <!--  DataTemplate for PropertyItem  -->
-    <DataTemplate DataType="{x:Type local:PropertyItem}">
+    <!--  DataTemplate for property rows (recycled containers)  -->
+    <DataTemplate DataType="{x:Type local:PropertyItemRow}">
         <local:PropertyItemContainer />
     </DataTemplate>
 
-    <!--  DataTemplate for PropertyGroupItem  -->
-    <DataTemplate DataType="{x:Type local:PropertyGroupItem}">
-        <local:PropertyGroupContainer />
+    <!--  DataTemplate for group header rows  -->
+    <DataTemplate DataType="{x:Type local:PropertyGroupRow}">
+        <ToggleButton
+            Height="32"
+            Padding="8,0"
+            HorizontalAlignment="Stretch"
+            HorizontalContentAlignment="Left"
+            IsChecked="{Binding IsExpanded, Mode=TwoWay}">
+            <StackPanel Orientation="Horizontal">
+                <TextBlock
+                    Width="16"
+                    VerticalAlignment="Center"
+                    FontFamily="Segoe MDL2 Assets"
+                    FontSize="10">
+                    <TextBlock.Style>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="Text" Value="&#xE76C;" />
+                            <Style.Triggers>
+                                <DataTrigger Binding="{Binding IsExpanded}" Value="True">
+                                    <Setter Property="Text" Value="&#xE70D;" />
+                                </DataTrigger>
+                            </Style.Triggers>
+                        </Style>
+                    </TextBlock.Style>
+                </TextBlock>
+                <TextBlock VerticalAlignment="Center" FontWeight="SemiBold" Text="{Binding GroupName}" />
+            </StackPanel>
+        </ToggleButton>
     </DataTemplate>
 
     <!--  Style for ToggleButton in PropertyPanel header  -->
@@ -49,7 +74,12 @@
         <Setter Property="ItemsPanel">
             <Setter.Value>
                 <ItemsPanelTemplate>
-                    <StackPanel IsItemsHost="True" Orientation="Vertical" />
+                    <VirtualizingStackPanel
+                        IsItemsHost="True"
+                        IsVirtualizing="True"
+                        Orientation="Vertical"
+                        ScrollUnit="Pixel"
+                        VirtualizationMode="Recycling" />
                 </ItemsPanelTemplate>
             </Setter.Value>
         </Setter>
@@ -111,6 +141,7 @@
 
                             <!--  Items Presenter  -->
                             <ScrollViewer
+                                CanContentScroll="True"
                                 Focusable="False"
                                 HorizontalScrollBarVisibility="Disabled"
                                 VerticalScrollBarVisibility="Auto">
