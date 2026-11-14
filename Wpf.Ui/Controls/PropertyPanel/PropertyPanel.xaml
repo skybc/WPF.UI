@@ -3,6 +3,8 @@
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
     xmlns:local="clr-namespace:Wpf.Ui.Controls">
 
+    <BooleanToVisibilityConverter x:Key="PropertyPanelBooleanToVisibilityConverter" />
+
     <!--  DataTemplate for property rows (recycled containers)  -->
     <DataTemplate DataType="{x:Type local:PropertyItemRow}">
         <local:PropertyItemContainer />
@@ -33,7 +35,10 @@
                         </Style>
                     </TextBlock.Style>
                 </TextBlock>
-                <TextBlock VerticalAlignment="Center" FontWeight="SemiBold" Text="{Binding GroupName}" />
+                <TextBlock
+                    VerticalAlignment="Center"
+                    FontWeight="SemiBold"
+                    Text="{Binding GroupName}" />
             </StackPanel>
         </ToggleButton>
     </DataTemplate>
@@ -70,7 +75,7 @@
 
     <!--  Default style for PropertyPanel  -->
     <Style TargetType="{x:Type local:PropertyPanel}">
-        <Setter Property="Padding" Value="12" />
+        <Setter Property="Padding" Value="4" />
         <Setter Property="ItemsPanel">
             <Setter.Value>
                 <ItemsPanelTemplate>
@@ -93,10 +98,7 @@
                         BorderThickness="{TemplateBinding BorderThickness}">
                         <DockPanel>
                             <!--  Header with search and sort buttons  -->
-                            <Grid
-                                Height="40"
-                                Margin="0,0,0,8"
-                                DockPanel.Dock="Top">
+                            <Grid Margin="0,0,0,8" DockPanel.Dock="Top">
                                 <Grid.ColumnDefinitions>
                                     <ColumnDefinition Width="Auto" />
                                     <ColumnDefinition Width="Auto" />
@@ -131,12 +133,14 @@
 
                                 <!--  Search TextBox  -->
                                 <TextBox
+                                    x:Name="SearchBox"
                                     Grid.Column="2"
                                     Height="32"
                                     Margin="0,0,0,0"
                                     Padding="8,6,8,6"
                                     VerticalAlignment="Center"
-                                    Text="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=SearchText, UpdateSourceTrigger=PropertyChanged}" />
+                                    Text="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=SearchText, UpdateSourceTrigger=PropertyChanged}"
+                                    Visibility="{Binding RelativeSource={RelativeSource TemplatedParent}, Path=ShowSearchBox, Converter={StaticResource PropertyPanelBooleanToVisibilityConverter}}" />
                             </Grid>
 
                             <!--  Items Presenter  -->

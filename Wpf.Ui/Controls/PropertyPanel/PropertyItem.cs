@@ -88,6 +88,11 @@ public sealed class PropertyItem : INotifyPropertyChanged, IDisposable
     public PropertyComboBoxAttribute? ComboBoxAttribute => _metadata.ComboBoxAttribute;
 
     /// <summary>
+    /// ComboBox 下拉数据源，按 <see cref="PropertyComboBoxAttribute.ItemsSourcePath"/> 从当前编辑对象读取。
+    /// </summary>
+    public object? ComboBoxItemsSource => GetComboBoxItemsSource();
+
+    /// <summary>
     /// Gets the IValueConverter instance if one is specified in the attribute.
     /// Converter is lazily instantiated and cached.
     /// </summary>
@@ -284,6 +289,7 @@ public sealed class PropertyItem : INotifyPropertyChanged, IDisposable
         try
         {
             OnPropertyChanged(nameof(CurrentValue));
+            OnPropertyChanged(nameof(ComboBoxItemsSource));
             OnPropertyChanged(nameof(Hint));
         }
         finally
@@ -498,9 +504,55 @@ public sealed class PropertyItem : INotifyPropertyChanged, IDisposable
         }
     }
 
+    private object? GetComboBoxItemsSource()
+    {
+        var path = ComboBoxAttribute?.ItemsSourcePath;
+        if (string.IsNullOrWhiteSpace(path) || _owner == null)
+        {
+            return null;
+        }
+
+        return GetValueAtPath(_owner, path);
+    }
+
+    private static object? GetValueAtPath(object owner, string path)
+    {
+        object? current = owner;
+        foreach (var segment in path.Split('.'))
+        {
+            if (string.IsNullOrWhiteSpace(segment) || current == null)
+            {
+                return null;
+            }
+
+            var property = current.GetType().GetProperty(
+                segment,
+                BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase);
+            if (property == null)
+            {
+                return null;
+            }
+
+            current = property.GetValue(current);
+        }
+
+        return current;
+    }
+
     private void OwnerOnPropertyChanged(object? sender, PropertyChangedEventArgs e)
     {
-        if (_committing || !(e.PropertyName == Name || string.IsNullOrEmpty(e.PropertyName)))
+        if (_committing)
+        {
+            return;
+        }
+
+        var itemsSourcePath = ComboBoxAttribute?.ItemsSourcePath;
+        var itemsSourceAffected = !string.IsNullOrWhiteSpace(itemsSourcePath)
+            && (string.IsNullOrEmpty(e.PropertyName)
+                || string.Equals(e.PropertyName, itemsSourcePath, StringComparison.Ordinal)
+                || itemsSourcePath.StartsWith(e.PropertyName + ".", StringComparison.Ordinal));
+
+        if (!(e.PropertyName == Name || string.IsNullOrEmpty(e.PropertyName) || itemsSourceAffected))
         {
             return;
         }

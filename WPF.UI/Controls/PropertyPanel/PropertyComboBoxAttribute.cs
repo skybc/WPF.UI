@@ -10,7 +10,8 @@ namespace Wpf.Ui.Controls;
 public sealed class PropertyComboBoxAttribute : Attribute
 {
     /// <summary>
-    /// DataContext-relative binding path used as ItemsSource for ComboBox.
+    /// 被编辑对象（PropertyPanel 当前选中对象）上的成员路径，作为 ComboBox 的 ItemsSource。
+    /// 支持点分路径（如 <c>Foo.Bar</c>）。
     /// </summary>
     public string? ItemsSourcePath { get; set; }
 
@@ -36,7 +37,7 @@ public sealed class PropertyComboBoxAttribute : Attribute
     /// <summary>
     /// Initializes a new instance of the PropertyComboBoxAttribute class with ItemsSourcePath.
     /// </summary>
-    /// <param name="itemsSourcePath">DataContext-relative binding path for ItemsSource.</param>
+    /// <param name="itemsSourcePath">当前编辑对象上的成员路径，用作 ComboBox ItemsSource。</param>
     public PropertyComboBoxAttribute(string? itemsSourcePath)
     {
         ItemsSourcePath = itemsSourcePath;
@@ -45,7 +46,7 @@ public sealed class PropertyComboBoxAttribute : Attribute
     /// <summary>
     /// Initializes a new instance of the PropertyComboBoxAttribute class with all parameters.
     /// </summary>
-    /// <param name="itemsSourcePath">DataContext-relative binding path for ItemsSource.</param>
+    /// <param name="itemsSourcePath">当前编辑对象上的成员路径，用作 ComboBox ItemsSource。</param>
     /// <param name="displayMemberPath">Property to display in the ComboBox.</param>
     /// <param name="selectedValuePath">Property to use as the selected value.</param>
     public PropertyComboBoxAttribute(string? itemsSourcePath, string? displayMemberPath, string? selectedValuePath)

@@ -88,6 +88,11 @@ public sealed class PropertyPanelAttribute : Attribute
     public double DisplayNameWidth { get; set; } = 0d;
 
     /// <summary>
+    /// 为 true 时 DisplayName 单独占一行，编辑器在下一行并占满整行宽度。默认 false。
+    /// </summary>
+    public bool DisplayNameOnSeparateLine { get; set; }
+
+    /// <summary>
     /// Optional IValueConverter type for the binding. The type must implement <see cref="System.Windows.Data.IValueConverter"/>.
     /// This is used when binding a custom editor element to the property value.
     /// Only applies when <see cref="EditorElementType"/> is specified.

@@ -47,13 +47,18 @@ public class PropertyPanel : ItemsControl
         new PropertyMetadata(null, OnRefreshPropertyChanged));
 
     /// <summary>
+    /// 属性 DisplayName（标题）列默认宽度，与 <see cref="DisplayNameWidthProperty"/> 默认值一致。
+    /// </summary>
+    internal const double DefaultDisplayNameWidth = 80d;
+
+    /// <summary>
     /// Dependency property for DisplayNameWidth.
     /// </summary>
     public static readonly DependencyProperty DisplayNameWidthProperty = DependencyProperty.Register(
         nameof(DisplayNameWidth),
         typeof(double),
         typeof(PropertyPanel),
-        new PropertyMetadata(80d, OnRefreshPropertyChanged));
+        new PropertyMetadata(DefaultDisplayNameWidth, OnRefreshPropertyChanged));
 
     /// <summary>
     /// Dependency property for DisplayNameHorizontalAlignment.
@@ -90,6 +95,33 @@ public class PropertyPanel : ItemsControl
         typeof(string),
         typeof(PropertyPanel),
         new PropertyMetadata(string.Empty, OnSearchTextChanged));
+
+    /// <summary>
+    /// Dependency property for ShowSortByCategoryButton.
+    /// </summary>
+    public static readonly DependencyProperty ShowSortByCategoryButtonProperty = DependencyProperty.Register(
+        nameof(ShowSortByCategoryButton),
+        typeof(bool),
+        typeof(PropertyPanel),
+        new PropertyMetadata(true, OnSortButtonOptionsChanged));
+
+    /// <summary>
+    /// Dependency property for ShowSortByNameButton.
+    /// </summary>
+    public static readonly DependencyProperty ShowSortByNameButtonProperty = DependencyProperty.Register(
+        nameof(ShowSortByNameButton),
+        typeof(bool),
+        typeof(PropertyPanel),
+        new PropertyMetadata(true, OnSortButtonOptionsChanged));
+
+    /// <summary>
+    /// Dependency property for ShowSearchBox.
+    /// </summary>
+    public static readonly DependencyProperty ShowSearchBoxProperty = DependencyProperty.Register(
+        nameof(ShowSearchBox),
+        typeof(bool),
+        typeof(PropertyPanel),
+        new PropertyMetadata(true));
 
     private static readonly TimeSpan SearchDebounce = TimeSpan.FromMilliseconds(150);
 
@@ -160,7 +192,7 @@ public class PropertyPanel : ItemsControl
     public int PooledEditorCount => this.editorPool.Count;
 
     /// <summary>
-    /// Gets or sets the width of the DisplayName label. Default is 80.
+    /// 获取或设置属性 DisplayName（标题）列默认宽度；当 <see cref="PropertyPanelAttribute.DisplayNameWidth"/> 为 0 时行容器继承此值。默认 80。
     /// </summary>
     public double DisplayNameWidth
     {
@@ -204,6 +236,33 @@ public class PropertyPanel : ItemsControl
         set => this.SetValue(SearchTextProperty, value);
     }
 
+    /// <summary>
+    /// 是否显示“按分类排序”按钮。为 false 时若当前为分类排序且仍允许按名称排序，则自动切换为按名称排序。
+    /// </summary>
+    public bool ShowSortByCategoryButton
+    {
+        get => (bool)this.GetValue(ShowSortByCategoryButtonProperty);
+        set => this.SetValue(ShowSortByCategoryButtonProperty, value);
+    }
+
+    /// <summary>
+    /// 是否显示“按名称排序”按钮。为 false 时若当前为名称排序且仍允许按分类排序，则自动切换为按分类排序。
+    /// </summary>
+    public bool ShowSortByNameButton
+    {
+        get => (bool)this.GetValue(ShowSortByNameButtonProperty);
+        set => this.SetValue(ShowSortByNameButtonProperty, value);
+    }
+
+    /// <summary>
+    /// 是否显示搜索框。默认 true；设为 false 时仅隐藏 UI，<see cref="SearchText"/> 过滤逻辑不变。
+    /// </summary>
+    public bool ShowSearchBox
+    {
+        get => (bool)this.GetValue(ShowSearchBoxProperty);
+        set => this.SetValue(ShowSearchBoxProperty, value);
+    }
+
     internal PropertyEditorPool EditorPool => this.editorPool;
 
     internal void RaiseEditCompleted(PropertyEditCompletedEventArgs args)
@@ -231,6 +290,7 @@ public class PropertyPanel : ItemsControl
         this.sortCategoryButton = this.GetTemplateChild("SortByCategoryButton") as ToggleButton;
         this.sortNameButton = this.GetTemplateChild("SortByNameButton") as ToggleButton;
 
+        this.CoerceSortModeForVisibleButtons();
         this.UpdateSortButtons();
 
         if (this.sortCategoryButton != null)
@@ -278,13 +338,54 @@ public class PropertyPanel : ItemsControl
         }
     }
 
+    private static void OnSortButtonOptionsChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
+    {
+        if (d is PropertyPanel panel)
+        {
+            panel.CoerceSortModeForVisibleButtons();
+            panel.UpdateSortButtons();
+            panel.ScheduleRefresh();
+        }
+    }
+
+    /// <summary>
+    /// 在排序按钮被隐藏时，将 <see cref="SortMode"/> 收敛到仍可用的排序方式。
+    /// </summary>
+    private void CoerceSortModeForVisibleButtons()
+    {
+        if (!this.ShowSortByCategoryButton
+            && this.SortMode == PropertySortMode.Category
+            && this.ShowSortByNameButton)
+        {
+            this.SetCurrentValue(SortModeProperty, PropertySortMode.Name);
+            return;
+        }
+
+        if (!this.ShowSortByNameButton
+            && this.SortMode == PropertySortMode.Name
+            && this.ShowSortByCategoryButton)
+        {
+            this.SetCurrentValue(SortModeProperty, PropertySortMode.Category);
+        }
+    }
+
     private void OnSortCategoryChecked(object sender, RoutedEventArgs e)
     {
+        if (!this.ShowSortByCategoryButton)
+        {
+            return;
+        }
+
         this.SetCurrentValue(SortModeProperty, PropertySortMode.Category);
     }
 
     private void OnSortNameChecked(object sender, RoutedEventArgs e)
     {
+        if (!this.ShowSortByNameButton)
+        {
+            return;
+        }
+
         this.SetCurrentValue(SortModeProperty, PropertySortMode.Name);
     }
 
@@ -309,11 +410,19 @@ public class PropertyPanel : ItemsControl
     {
         if (this.sortCategoryButton != null)
         {
+            this.sortCategoryButton.Visibility = this.ShowSortByCategoryButton
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            this.sortCategoryButton.IsEnabled = this.ShowSortByCategoryButton;
             this.sortCategoryButton.IsChecked = this.SortMode == PropertySortMode.Category;
         }
 
         if (this.sortNameButton != null)
         {
+            this.sortNameButton.Visibility = this.ShowSortByNameButton
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            this.sortNameButton.IsEnabled = this.ShowSortByNameButton;
             this.sortNameButton.IsChecked = this.SortMode == PropertySortMode.Name;
         }
     }
@@ -382,7 +491,7 @@ public class PropertyPanel : ItemsControl
         var types = owners.Length > 1 ? owners.Select(o => PropertyMetadataCache.Get(o.GetType())).ToArray() : null;
         var search = this.SearchText;
         var hasSearch = !string.IsNullOrWhiteSpace(search);
-        var source = this.SortMode == PropertySortMode.Name ? metadata.ByDisplayName : metadata.Properties;
+        var source =  metadata.Properties;
 
         var result = new List<PropertyRow>(source.Length + 8);
 
@@ -504,7 +613,8 @@ public class PropertyPanel : ItemsControl
                 || other.FileAttribute?.Extension != m.FileAttribute?.Extension
                 || other.ComboBoxAttribute?.ItemsSourcePath != m.ComboBoxAttribute?.ItemsSourcePath
                 || other.ComboBoxAttribute?.DisplayMemberPath != m.ComboBoxAttribute?.DisplayMemberPath
-                || other.ComboBoxAttribute?.SelectedValuePath != m.ComboBoxAttribute?.SelectedValuePath)
+                || other.ComboBoxAttribute?.SelectedValuePath != m.ComboBoxAttribute?.SelectedValuePath
+                || other.Attribute.DisplayNameOnSeparateLine != m.Attribute.DisplayNameOnSeparateLine)
             {
                 return null;
             }

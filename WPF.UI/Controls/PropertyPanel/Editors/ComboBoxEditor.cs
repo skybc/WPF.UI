@@ -42,7 +42,11 @@ internal class ComboBoxEditor : PropertyEditorBase
             {
                 if (!string.IsNullOrWhiteSpace(comboAttr.ItemsSourcePath))
                 {
-                    var itemsBinding = new Binding(comboAttr.ItemsSourcePath);
+                    var itemsBinding = new Binding(nameof(PropertyItem.ComboBoxItemsSource))
+                    {
+                        Source = item,
+                        Mode = BindingMode.OneWay,
+                    };
                     comboBox.SetBinding(ItemsControl.ItemsSourceProperty, itemsBinding);
                 }
 
